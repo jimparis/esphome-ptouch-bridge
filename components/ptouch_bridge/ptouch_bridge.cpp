@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "cJSON.h"
@@ -873,6 +874,203 @@ esp_err_t PtouchBridge::disconnect_handler_(httpd_req_t *request) {
   return instance_->send_information_(request, "200 OK");
 }
 
+// The three routes below implement the HTTP API of ptouch_bridge.py from
+// https://github.com/thatgoodpickle/haos-labelprinter, so that its "Bridge"
+// connection can use this firmware directly:
+//   GET  /health         -> {"ok": true}, without authentication
+//   GET  /status         -> {"status": "<64 hex digits>"}
+//   POST /print?pages=N  -> {"ok": true} after N pages were printed
+// Failures are {"error": "..."}: 409 with comma-separated printer error names,
+// 503 when the printer cannot be reached.
+
+esp_err_t PtouchBridge::haos_send_(httpd_req_t *request, const char *status, const char *key, const char *value) {
+  cJSON *root = cJSON_CreateObject();
+  if (value != nullptr)
+    cJSON_AddStringToObject(root, key, value);
+  else
+    cJSON_AddBoolToObject(root, key, true);
+  char *body = cJSON_PrintUnformatted(root);
+  cJSON_Delete(root);
+  if (body == nullptr)
+    return httpd_resp_send_500(request);
+  httpd_resp_set_status(request, status);
+  httpd_resp_set_type(request, "application/json");
+  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+  esp_err_t result = httpd_resp_sendstr(request, body);
+  free(body);
+  return result;
+}
+
+uint32_t PtouchBridge::haos_pages_(httpd_req_t *request) {
+  char query[64];
+  char value[8];
+  if (httpd_req_get_url_query_str(request, query, sizeof(query)) != ESP_OK ||
+      httpd_query_key_value(query, "pages", value, sizeof(value)) != ESP_OK)
+    return 1;
+  unsigned long pages = std::strtoul(value, nullptr, 10);
+  return static_cast<uint32_t>(std::min(std::max(pages, 1UL), 100UL));
+}
+
+std::string PtouchBridge::haos_errors_(const uint8_t frame[STATUS_BYTES]) {
+  static const char *const names[2][8] = {
+      {"no_media", "end_of_media", "cutter_jam", "weak_battery", "high_voltage_adapter", nullptr, nullptr, nullptr},
+      {"replace_media", "expansion_buffer_full", "communication_error", "communication_buffer_full", "cover_open",
+       "cancel_key", "media_cannot_be_fed", "system_error"},
+  };
+  std::string result;
+  for (size_t byte = 0; byte < 2; byte++) {
+    for (size_t bit = 0; bit < 8; bit++) {
+      if ((frame[8 + byte] & (1U << bit)) == 0 || names[byte][bit] == nullptr)
+        continue;
+      if (!result.empty())
+        result += ",";
+      result += names[byte][bit];
+    }
+  }
+  return result.empty() ? "printer_error" : result;
+}
+
+// Tape length of a job in 1/360 inch, the unit of count_print_, from its print
+// information (ESC i z) and margin (ESC i d) commands. The jobs have 180 dpi.
+uint32_t PtouchBridge::haos_tape_length_(const uint8_t *job, size_t length) {
+  size_t i = 0;
+  while (i < length && job[i] == 0)
+    i++;
+  uint32_t lines = 0;
+  uint32_t margin = 0;
+  while (i + 2 < length && job[i] == 0x1B) {
+    if (job[i + 1] == '@') {
+      i += 2;
+      continue;
+    }
+    if (job[i + 1] != 'i')
+      break;
+    if (job[i + 2] == 'z' && i + 13 <= length) {
+      lines = job[i + 7] | (job[i + 8] << 8) | (job[i + 9] << 16) | (static_cast<uint32_t>(job[i + 10]) << 24);
+      i += 13;
+    } else if (job[i + 2] == 'd' && i + 5 <= length) {
+      margin = job[i + 3] | (job[i + 4] << 8);
+      i += 5;
+    } else {
+      i += 4;  // ESC i a, ESC i M and ESC i K have one parameter byte
+    }
+  }
+  return lines == 0 ? 0 : (lines + 2 * margin) * 2;
+}
+
+esp_err_t PtouchBridge::haos_health_handler_(httpd_req_t *request) {
+  return haos_send_(request, "200 OK", "ok", nullptr);
+}
+
+esp_err_t PtouchBridge::haos_status_handler_(httpd_req_t *request) {
+  auto *self = instance_;
+  if (!self->authorized_(request))
+    return haos_send_(request, "401 Unauthorized", "error", "unauthorized");
+  // The client gives up after 15 seconds.
+  esp_err_t error = self->begin_transaction_(9000);
+  if (error != ESP_OK)
+    return haos_send_(request, "503 Service Unavailable", "error", "printer is not connected");
+
+  // No ESC @ here: an initialization would feed out a label held by chain printing.
+  static const uint8_t command[] = {0x1B, 'i', 'S'};
+  uint8_t frame[STATUS_BYTES];
+  error = self->send_(command, sizeof(command), 2000);
+  if (error == ESP_OK)
+    error = self->receive_(frame, sizeof(frame), 3000);
+  if (error == ESP_OK && (frame[0] != 0x80 || frame[1] != 0x20))
+    error = ESP_ERR_INVALID_RESPONSE;
+  if (error != ESP_OK) {
+    self->abort_transaction_();
+    return haos_send_(request, "503 Service Unavailable", "error", esp_err_to_name(error));
+  }
+  self->update_status_(frame);
+  self->end_transaction_();
+
+  char hex[2 * STATUS_BYTES + 1];
+  for (size_t i = 0; i < STATUS_BYTES; i++)
+    std::snprintf(hex + 2 * i, 3, "%02x", frame[i]);
+  return haos_send_(request, "200 OK", "status", hex);
+}
+
+esp_err_t PtouchBridge::haos_print_handler_(httpd_req_t *request) {
+  auto *self = instance_;
+  if (!self->authorized_(request))
+    return haos_send_(request, "401 Unauthorized", "error", "unauthorized");
+  if (request->content_len == 0 || request->content_len > MAX_PAGE_BYTES)
+    return haos_send_(request, "400 Bad Request", "error", "bad Content-Length");
+  const uint32_t pages = haos_pages_(request);
+  // The client gives up after 30 + 15 * pages seconds; answer before that.
+  const int64_t deadline = esp_timer_get_time() + (25 + 15 * static_cast<int64_t>(pages)) * 1000000LL;
+
+  esp_err_t error = self->begin_transaction_(15000);
+  if (error != ESP_OK) {
+    self->count_failed_print_("Printer is not connected");
+    return haos_send_(request, "503 Service Unavailable", "error", "printer is not connected");
+  }
+
+  uint8_t header[JOB_HEADER_BYTES];
+  size_t header_length = 0;
+  uint8_t buffer[1024];
+  size_t remaining = request->content_len;
+  bool submitted = false;
+  while (error == ESP_OK && remaining > 0) {
+    if (esp_timer_get_time() >= deadline) {
+      error = ESP_ERR_TIMEOUT;
+      break;
+    }
+    int count = httpd_req_recv(request, reinterpret_cast<char *>(buffer), std::min(remaining, sizeof(buffer)));
+    if (count == HTTPD_SOCK_ERR_TIMEOUT)
+      continue;
+    if (count <= 0) {
+      error = ESP_FAIL;
+      break;
+    }
+    const size_t copy = std::min(static_cast<size_t>(count), sizeof(header) - header_length);
+    std::memcpy(header + header_length, buffer, copy);
+    header_length += copy;
+    submitted = true;
+    error = self->send_(buffer, count, 10000);
+    remaining -= count;
+  }
+
+  uint8_t frame[STATUS_BYTES] = {};
+  uint32_t completed = 0;
+  bool printer_error = false;
+  while (error == ESP_OK && completed < pages && !printer_error) {
+    const int64_t left_ms = (deadline - esp_timer_get_time()) / 1000;
+    if (left_ms <= 0) {
+      error = ESP_ERR_TIMEOUT;
+      break;
+    }
+    error = self->receive_(frame, sizeof(frame), static_cast<uint32_t>(left_ms));
+    if (error != ESP_OK)
+      break;
+    if (frame[18] == 1)
+      completed++;
+    else if (frame[18] == 2 || frame[8] != 0 || frame[9] != 0)
+      printer_error = true;
+  }
+
+  if (error != ESP_OK) {
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "%s%s", submitted ? "Outcome unknown: " : "", esp_err_to_name(error));
+    ESP_LOGE(TAG, "Print job failed: %s", detail);
+    self->count_failed_print_(detail);
+    self->abort_transaction_();
+    return haos_send_(request, "503 Service Unavailable", "error", detail);
+  }
+
+  self->update_status_(frame);
+  self->end_transaction_();
+  if (printer_error) {
+    const std::string errors = haos_errors_(frame);
+    self->count_failed_print_(errors.c_str());
+    return haos_send_(request, "409 Conflict", "error", errors.c_str());
+  }
+  self->count_print_(haos_tape_length_(header, header_length));
+  return haos_send_(request, "200 OK", "ok", nullptr);
+}
+
 esp_err_t PtouchBridge::start_http_() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.stack_size = 8192;
@@ -887,6 +1085,9 @@ esp_err_t PtouchBridge::start_http_() {
       {.uri = "/api/v1/bridge/status", .method = HTTP_POST, .handler = status_handler_, .user_ctx = nullptr},
       {.uri = "/api/v1/bridge/page", .method = HTTP_POST, .handler = page_handler_, .user_ctx = nullptr},
       {.uri = "/api/v1/bridge/disconnect", .method = HTTP_POST, .handler = disconnect_handler_, .user_ctx = nullptr},
+      {.uri = "/health", .method = HTTP_GET, .handler = haos_health_handler_, .user_ctx = nullptr},
+      {.uri = "/status", .method = HTTP_GET, .handler = haos_status_handler_, .user_ctx = nullptr},
+      {.uri = "/print", .method = HTTP_POST, .handler = haos_print_handler_, .user_ctx = nullptr},
   };
   for (const auto &route : routes) {
     error = httpd_register_uri_handler(this->server_, &route);

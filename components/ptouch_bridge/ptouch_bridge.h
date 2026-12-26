@@ -88,6 +88,7 @@ class PtouchBridge : public Component {
   static constexpr size_t MAX_PAGE_BYTES = 300 * 1024;
   static constexpr size_t WRITE_CHUNK = 512;
   static constexpr size_t RX_BUFFER_SIZE = 2048;
+  static constexpr size_t JOB_HEADER_BYTES = 192;
   static constexpr uint32_t WIFI_SETTLE_MS = 3000;
   static constexpr uint32_t CONNECT_TIMEOUT_MS = 15000;
   static constexpr uint32_t SPP_RESET_TIMEOUT_MS = 10000;
@@ -154,6 +155,16 @@ class PtouchBridge : public Component {
   static esp_err_t send_status_frame_(httpd_req_t *request,
                                       const uint8_t frame[STATUS_BYTES]);
   static uint32_t tape_length_header_(httpd_req_t *request);
+
+  // HTTP API of ptouch_bridge.py from the Home Assistant integration
+  // https://github.com/thatgoodpickle/haos-labelprinter
+  static esp_err_t haos_health_handler_(httpd_req_t *request);
+  static esp_err_t haos_status_handler_(httpd_req_t *request);
+  static esp_err_t haos_print_handler_(httpd_req_t *request);
+  static esp_err_t haos_send_(httpd_req_t *request, const char *status, const char *key, const char *value);
+  static uint32_t haos_pages_(httpd_req_t *request);
+  static std::string haos_errors_(const uint8_t frame[STATUS_BYTES]);
+  static uint32_t haos_tape_length_(const uint8_t *job, size_t length);
 
   static void gap_callback_(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param);
   static void spp_callback_(esp_spp_cb_event_t event, esp_spp_cb_param_t *param);

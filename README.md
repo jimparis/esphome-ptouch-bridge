@@ -97,3 +97,15 @@ All routes accept `Authorization: Bearer TOKEN` when `http_token` is nonempty:
 The page route accepts a Brother raster command stream. The label server also
 sends `X-Ptouch-Tape-Length-Dots`, allowing the bridge to publish tape usage
 only after the printer reports completion.
+
+### Home Assistant integration haos-labelprinter
+
+The bridge also answers the HTTP API of `ptouch_bridge.py` from
+[thatgoodpickle/haos-labelprinter](https://github.com/thatgoodpickle/haos-labelprinter),
+a Home Assistant integration with a label editor and print actions. Choose
+**Bridge** there, enter `http://<address of the ESP32>` as the URL and the
+bridge token as the token.
+
+- `GET /health` (no authentication)
+- `GET /status`
+- `POST /print?pages=N`
